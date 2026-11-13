@@ -1,34 +1,17 @@
 version: '3'
 
-vars:
-  PLENARY_DIR: .deps/plenary.nvim
-
 tasks:
-  deps:
-    desc: Vendor test-time dependencies (plenary.nvim) into .deps/
-    status:
-      - test -d {{.PLENARY_DIR}}
-    cmds:
-      - mkdir -p .deps
-      - git clone --depth 1 https://github.com/nvim-lua/plenary.nvim {{.PLENARY_DIR}}
-
   test:
-    desc: Run the full test suite
-    deps: [deps]
+    desc: "Run all tests with the Nvim test harness (see Makefile)"
     cmds:
-      - >
-        nvim --headless --noplugin -u tests/minimal_init.lua
-        -c "PlenaryBustedDirectory tests/ { minimal_init = 'tests/minimal_init.lua' }"
+      - make test
 
-  test:file:
-    desc: 'Run a single spec file. Usage: task test:file -- tests/foo_spec.lua'
-    deps: [deps]
+  test-file:
+    desc: "Run a single spec file: task test-file -- test/deinflection_spec.lua"
     cmds:
-      - >
-        nvim --headless --noplugin -u tests/minimal_init.lua
-        -c "PlenaryBustedFile {{.CLI_ARGS}}"
+      - make test TEST_FILE={{.CLI_ARGS}}
 
   clean:
-    desc: Remove vendored test deps
+    desc: Remove the downloaded test harness and test state (.deps/)
     cmds:
       - rm -rf .deps

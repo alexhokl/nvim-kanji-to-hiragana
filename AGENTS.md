@@ -26,26 +26,33 @@ Default cache path: `stdpath('cache') .. "/nvim-kanji-to-hiragana-index.lua"`
 
 ## Testing
 
-Tests use `plenary.busted` orchestrated via `Taskfile.yml`.
+Tests use the Nvim plugin test harness (`:help dev-test-plugin`) via
+`Makefile` (a verbatim copy of Neovim's `contrib/plugin_test.mk`; do not edit
+it). Specs are `test/*_spec.lua`; fixtures are in `test/fixtures/`.
 
 ```sh
-task test                                       # full suite
-task test:file -- tests/<spec>_spec.lua         # single file
-task clean                                      # drop vendored plenary
+task test                                       # full suite (make test)
+task test-file -- test/<spec>_spec.lua          # single file
+make test TEST_FILE=test/<spec>_spec.lua TEST_FILTER=<name>
+task clean                                      # drop .deps/ (harness, logs)
 ```
 
-`task deps` clones plenary into `.deps/plenary.nvim` (gitignored). The headless
-runner is invoked with `tests/minimal_init.lua`; do not load tests through your
-personal Neovim config.
+`make test` downloads the harness modules into `.deps/neovim/master`
+(gitignored). The runner is itself `nvim -l`; each `h.clear(n)` (see
+`test/helpers.lua`) starts a fresh child Nvim with `--clean`, appends the repo
+to 'runtimepath', resets `plugin.options` to `plugin._defaults_for_test()` and
+records notifications in the child's `_G.notified`. Plugin code runs in the
+child through `n.exec_lua(fn, ...)`: pass data as arguments (no upvalues) and
+return only serializable values. Stub `vim.ui.select`, `vim.system` etc.
+inside the child; no restore is needed.
 
-When adding tests, use `plugin._internal` (test-only surface) and
-`plugin._defaults_for_test()`. The `set_notify` / `set_web_lookup` injectors
+Use `plugin._internal` (test-only surface) through `h.internal`,
+`h.set_options` and `h.lookup`. The `set_notify` / `set_web_lookup` injectors
 work because the corresponding production locals are forward-declared so that
 `set_*` and the consumers share the same upvalue — preserve that pattern if
-you add new injectables. Stub `vim.api.nvim_echo` in any test that exercises
-`report_error` to keep the busted output clean.
+you add new injectables. Keep `test/helpers.lua` free of tests.
 
-Verb deinflection tests live in `tests/deinflection_spec.lua` and cover
+Verb deinflection tests live in `test/deinflection_spec.lua` and cover
 `deinflect()` unit tests (pure, no index) as well as `lookup_kanji_async()`
 integration tests using a stub index.
 
