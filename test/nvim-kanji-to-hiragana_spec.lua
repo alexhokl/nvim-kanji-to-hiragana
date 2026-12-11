@@ -11,7 +11,7 @@ local function set_options(opts)
 end
 
 local function lookup(word, setup)
-  return h.lookup(n, 'lookup_kanji_async', word, setup)
+  return h.lookup(n, 'lookup_kanji', word, setup)
 end
 
 t.describe('build_index_from_txt', function()
@@ -174,7 +174,7 @@ t.describe('load_index', function()
   end)
 end)
 
-t.describe('lookup_kanji_async', function()
+t.describe('lookup_kanji', function()
   local index = {
     ['食べる'] = { 'たべる' },
     ['今日'] = { 'きょう', 'こんにち' },
@@ -242,30 +242,70 @@ t.describe('lookup_kanji_async', function()
   end)
 end)
 
-t.describe('download_dictionary', function()
-  --- Stubs vim.system to report `code` (writing `payload` to the `--output`
-  --- path on success), runs download_dictionary and returns its result.
-  local function download(code, payload)
-    return n.exec_lua(function(c, p)
-      vim.system = function(cmd, _, on_exit)
-        for i, arg in ipairs(cmd) do
-          if arg == '--output' and c == 0 then
-            local f = assert(io.open(cmd[i + 1], 'wb'))
-            f:write(p)
-            f:close()
-          end
-        end
-        on_exit({ code = c, stderr = c == 0 and '' or 'HTTP 404' })
+t.describe('web fallback', function()
+  --- Stubs vim.net.request to answer with HTTP `status`, looks up a word
+  --- missing from the index with fallback_to_web on, and returns the
+  --- requested URL, the result and the notifications.
+  local function web_lookup(status)
+    return n.exec_lua(function(st)
+      local plugin = require('nvim-kanji-to-hiragana')
+      plugin._index = {}
+      plugin.options.fallback_to_web = true
+      local out = {}
+      vim.net.request = function(url, _, on_response)
+        out.url = url
+        local err = st >= 400 and ('Request failed with status ' .. st) or nil
+        vim.schedule(function()
+          on_response(err, { status = st, headers = {}, body = '' })
+        end)
       end
-      local done
-      require('nvim-kanji-to-hiragana')._internal.download_dictionary(function(ok)
-        done = ok
-      end)
-      vim.wait(200, function()
-        return done ~= nil
-      end)
-      return done
-    end, code, payload)
+      out.result = vim.async.run(plugin._internal.lookup_kanji, '猫'):wait(1000)
+      out.notified = _G.notified
+      return out
+    end, status)
+  end
+
+  t.before_each(function()
+    h.clear(n)
+  end)
+
+  t.it('requests the URL-encoded word from url_template', function()
+    t.eq('https://jisho.org/word/%E7%8C%AB', web_lookup(404).url)
+  end)
+
+  t.it('treats 404 as a miss without an error', function()
+    local r = web_lookup(404)
+    t.eq(nil, r.result)
+    t.eq({ 'No reading found for: 猫' }, r.notified)
+  end)
+
+  t.it('reports other HTTP errors', function()
+    local r = web_lookup(500)
+    t.eq(nil, r.result)
+    t.matches('Error fetching data: Request failed with status 500', r.notified[1])
+  end)
+end)
+
+t.describe('download_dictionary', function()
+  --- Stubs vim.net.request to answer with HTTP `status` (writing `payload`
+  --- to `outpath` on success), runs download_dictionary in a task and
+  --- returns its result.
+  local function download(status, payload)
+    return n.exec_lua(function(st, p)
+      vim.net.request = function(_, opts, on_response)
+        if st < 400 then
+          local f = assert(io.open(opts.outpath, 'wb'))
+          f:write(p)
+          f:close()
+        end
+        local err = st >= 400 and ('Request failed with status ' .. st) or nil
+        vim.schedule(function()
+          on_response(err, { status = st, headers = {}, body = '' })
+        end)
+      end
+      local plugin = require('nvim-kanji-to-hiragana')
+      return vim.async.run(plugin._internal.download_dictionary):wait(1000)
+    end, status, payload)
   end
 
   t.before_each(function()
@@ -281,7 +321,7 @@ t.describe('download_dictionary', function()
       require('nvim-kanji-to-hiragana')._index = { foo = { 'bar' } }
     end)
 
-    t.eq(true, download(0, '食べる|たべる|0:た\n'))
+    t.eq(true, download(200, '食べる|たべる|0:た\n'))
     t.eq('食べる|たべる|0:た\n', h.read_file(dest))
     t.eq(nil, vim.uv.fs_stat(cache)) -- cache removed
     t.eq(
@@ -293,11 +333,11 @@ t.describe('download_dictionary', function()
     os.remove(dest)
   end)
 
-  t.it('reports failure and does not move file when curl exits non-zero', function()
+  t.it('reports failure and does not move file on an HTTP error', function()
     local dest = vim.fn.tempname() .. '-missing'
     set_options({ dictionary_path = dest })
 
-    t.eq(false, download(22))
+    t.eq(false, download(404))
     t.eq(nil, vim.uv.fs_stat(dest))
   end)
 end)
@@ -315,7 +355,8 @@ t.describe('normal-mode insertion', function()
       vim.api.nvim_win_set_cursor(0, { 1, c })
 
       local kanji = vim.fn.expand('<cword>')
-      plugin._internal.lookup_kanji_async(kanji, function(hiragana)
+      vim.async.run(function()
+        local hiragana = plugin._internal.lookup_kanji(kanji)
         -- Mirror the production code: searchpos with 'bcn' finds the byte
         -- start of <cword> without moving the cursor, then we advance by
         -- #kanji bytes.
@@ -330,7 +371,7 @@ t.describe('normal-mode insertion', function()
         local cur = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ''
         local col = math.min(word_start_col + #kanji, #cur)
         vim.api.nvim_buf_set_text(0, row - 1, col, row - 1, col, { '(' .. hiragana .. ')' })
-      end)
+      end):wait(1000)
       return { kanji, vim.api.nvim_get_current_line() }
     end, index, line, col))
   end

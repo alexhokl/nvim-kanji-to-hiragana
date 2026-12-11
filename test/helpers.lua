@@ -40,8 +40,8 @@ function M.set_options(n, opts)
   end, opts)
 end
 
---- Runs `_internal[fn](word, callback)` (lookup_kanji_async or
---- lookup_hiragana_async) in the child and returns what happened.
+--- Runs `_internal[fn](word)` (lookup_kanji or lookup_hiragana) in a
+--- vim.async task in the child and returns what happened.
 --- @param n table the `test.functional.testnvim` module of the spec
 --- @param fn string
 --- @param word string
@@ -50,7 +50,7 @@ end
 ---   options: merged into plugin.options
 ---   select: stub vim.ui.select to pick items[select] (0 cancels)
 ---   web: stub the web lookup to return this reading (false returns nil)
---- @return table { called, result, notified, select_items }
+--- @return table { called (a result was returned), result, notified, select_items }
 function M.lookup(n, fn, word, setup)
   return n.exec_lua(function(f, w, s)
     local plugin = require('nvim-kanji-to-hiragana')
@@ -69,10 +69,9 @@ function M.lookup(n, fn, word, setup)
         return s.web or nil
       end)
     end
-    plugin._internal[f](w, function(r)
-      out.called = true
-      out.result = r
-    end)
+    local r = vim.async.run(plugin._internal[f], w):wait(1000)
+    out.called = r ~= nil
+    out.result = r
     out.notified = _G.notified
     return out
   end, fn, word, setup or {})

@@ -43,7 +43,7 @@ task clean                                      # drop .deps/ (harness, logs)
 to 'runtimepath', resets `plugin.options` to `plugin._defaults_for_test()` and
 records notifications in the child's `_G.notified`. Plugin code runs in the
 child through `n.exec_lua(fn, ...)`: pass data as arguments (no upvalues) and
-return only serializable values. Stub `vim.ui.select`, `vim.system` etc.
+return only serializable values. Stub `vim.ui.select`, `vim.net.request` etc.
 inside the child; no restore is needed.
 
 Use `plugin._internal` (test-only surface) through `h.internal`,
@@ -53,16 +53,20 @@ work because the corresponding production locals are forward-declared so that
 you add new injectables. Keep `test/helpers.lua` free of tests.
 
 Verb deinflection tests live in `test/deinflection_spec.lua` and cover
-`deinflect()` unit tests (pure, no index) as well as `lookup_kanji_async()`
+`deinflect()` unit tests (pure, no index) as well as `lookup_kanji()`
 integration tests using a stub index.
 
 ## Architecture quirks
 
-- **Async lookup**: `lookup_kanji_async(kanji, callback)` is callback-based
-  because `vim.ui.select` (used for homographs like 今日 → きょう/こんにち) is
-  async. Visual/normal-mode handlers capture the target insertion position
-  *before* invoking the lookup, then insert via `nvim_buf_set_text` inside the
-  callback. Do not assume the cursor is still where it started.
+- **Async lookup (`vim.async`, Neovim 0.13+)**: `lookup_kanji(kanji)`,
+  `lookup_hiragana(reading)`, `web_lookup_kanji` and `download_dictionary`
+  await `vim.ui.select` (used for homographs like 今日 → きょう/こんにち) and
+  `vim.net.request`, so they must run inside a task. Handlers start one with
+  `run(fn)` (`vim.async.run(fn):raise_on_error()`); tests use
+  `vim.async.run(fn, ...):wait(1000)`. `ui_select` looks `vim.ui.select` up at
+  call time so stubs and pickers installed later are used; keep it that way.
+  Handlers capture the target insertion position *before* starting the task.
+  Do not assume the cursor is still where it started.
 - **Verb deinflection**: when a word is not found in the index, `deinflect(word)`
   generates candidate dictionary forms and the lookup retries each one. Rules
   cover Ichidan (る-verb), Godan (all nine う-verb columns), irregular する/くる,
@@ -87,9 +91,9 @@ integration tests using a stub index.
 
 ## User-facing commands & defaults
 
-- `:KanjiToHiraganaDownloadDictionary` — async (`vim.system`) curl download to
-  `dictionary_path`; on success clears `M._index` and `cache_path`. The on-exit
-  callback is `vim.schedule_wrap`'d, so tests must `vim.wait()` for completion.
+- `:KanjiToHiraganaDownloadDictionary` — downloads with `vim.net.request`
+  (`outpath`, curl underneath) in a task to `dictionary_path`; on success
+  clears `M._index` and the caches. Tests stub `vim.net.request`.
 - `:KanjiToHiraganaRebuildIndex` — clears `M._index` and `cache_path`, then
   rebuilds.
 - `<leader>hi` is bound in both normal (`expand("<cword>")`) and visual modes.

@@ -12,7 +12,7 @@ Both directions look up offline against the
 
 ## Requirements
 
-- Neovim 0.9+
+- Neovim 0.13+ (uses `vim.async` and `vim.net.request`)
 - A copy of `JmdictFurigana.txt` downloaded locally.
 
 ### Download the dictionary

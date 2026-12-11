@@ -11,7 +11,7 @@ local function set_options(opts)
 end
 
 local function lookup(word, setup)
-  return h.lookup(n, 'lookup_hiragana_async', word, setup)
+  return h.lookup(n, 'lookup_hiragana', word, setup)
 end
 
 t.describe('build_reverse_index_from_txt', function()
@@ -96,7 +96,7 @@ t.describe('load_reverse_index', function()
   end)
 end)
 
-t.describe('lookup_hiragana_async', function()
+t.describe('lookup_hiragana', function()
   local reverse_index = {
     ['たべる'] = { '食べる' },
     ['ください'] = { '下さい', 'ください' },
@@ -168,9 +168,10 @@ t.describe('reverse insertion', function()
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
 
       local cword = vim.fn.expand('<cword>')
-      plugin._internal.lookup_hiragana_async(cword, function(kanji)
+      vim.async.run(function()
+        local kanji = plugin._internal.lookup_hiragana(cword)
         vim.api.nvim_buf_set_text(0, 0, 0, 0, 0, { kanji })
-      end)
+      end):wait(1000)
       return { cword, vim.api.nvim_get_current_line() }
     end))
     t.eq('たべる', reading)

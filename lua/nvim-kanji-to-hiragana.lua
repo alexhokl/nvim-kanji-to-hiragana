@@ -63,13 +63,13 @@ end
 -- ---------------------------------------------------------------------------
 
 local function file_mtime(path)
-  local stat = vim.loop.fs_stat(path)
+  local stat = vim.uv.fs_stat(path)
   if not stat then return nil end
   return stat.mtime.sec
 end
 
 local function build_index_from_txt(path)
-  if not vim.loop.fs_stat(path) then
+  if not vim.uv.fs_stat(path) then
     report_error({
       "Dictionary not found at " .. path,
       "Download JmdictFurigana.txt from",
@@ -180,7 +180,7 @@ end
 -- ---------------------------------------------------------------------------
 
 local function build_reverse_index_from_txt(path)
-  if not vim.loop.fs_stat(path) then
+  if not vim.uv.fs_stat(path) then
     report_error({
       "Dictionary not found at " .. path,
       "Download JmdictFurigana.txt from",
@@ -362,16 +362,21 @@ local function parse_jisho_html(html)
   return hiragana
 end
 
+-- Async: must run inside a vim.async task. vim.net.request does not block the
+-- UI while jisho.org answers.
 local web_lookup_kanji
 web_lookup_kanji = function(kanji)
   local encoded = url_encode(kanji)
   local url = M.options.url_template:gsub("{}", (encoded:gsub("%%", "%%%%")))
-  local result = vim.fn.system({ "curl", "-s", "-L", url })
-  if vim.v.shell_error ~= 0 then
-    notify("Error fetching data: " .. result, vim.log.levels.ERROR)
+  local err, res = vim.async.await(3, vim.net.request, url, {})
+  if err then
+    -- jisho.org answers 404 for unknown words: a miss, not an error.
+    if not (res and res.status == 404) then
+      notify("Error fetching data: " .. err, vim.log.levels.ERROR)
+    end
     return nil
   end
-  return parse_jisho_html(result)
+  return parse_jisho_html(res.body)
 end
 
 -- ---------------------------------------------------------------------------
@@ -854,80 +859,64 @@ local function deinflect(word)
 end
 
 -- ---------------------------------------------------------------------------
--- Lookup (async-aware due to vim.ui.select)
+-- Lookup (async: run inside a vim.async task)
 -- ---------------------------------------------------------------------------
 
-local function lookup_kanji_async(kanji, callback)
+-- Awaitable vim.ui.select; returns the choice or nil. vim.ui.select is looked
+-- up at call time so pickers (and test stubs) installed after load are used.
+local function ui_select(items, opts)
+  return vim.async.await(3, function(...) return vim.ui.select(...) end, items, opts)
+end
+
+-- Picks one of `items` according to `mode` ("select" | "first" | "all").
+local function choose(items, mode, prompt)
+  if #items == 1 or mode == "first" then return items[1] end
+  if mode == "all" then return table.concat(items, "/") end
+  return ui_select(items, { prompt = prompt })
+end
+
+-- Returns the reading of `kanji`, or nil (after notifying) when none is found
+-- or the picker is cancelled.
+local function lookup_kanji(kanji)
   local idx = load_index()
   local readings = idx and idx[kanji] or nil
 
   if not readings or #readings == 0 then
     -- Before giving up, attempt verb deinflection: generate candidate
     -- dictionary forms and look each one up in the index.
-    local candidates = deinflect(kanji)
-    for _, dict_form in ipairs(candidates) do
+    for _, dict_form in ipairs(deinflect(kanji)) do
       local alt = idx and idx[dict_form] or nil
       if alt and #alt > 0 then
-        -- Delegate to the same function so on_multiple_readings logic is reused.
-        lookup_kanji_async(dict_form, callback)
-        return
+        -- Recurse so on_multiple_readings logic is reused.
+        return lookup_kanji(dict_form)
       end
     end
 
-    if M.options.fallback_to_web then
-      local r = web_lookup_kanji(kanji)
-      if r then callback(r) else notify("No reading found for: " .. kanji) end
-    else
-      notify("No reading found for: " .. kanji)
-    end
-    return
+    local r = M.options.fallback_to_web and web_lookup_kanji(kanji) or nil
+    if not r then notify("No reading found for: " .. kanji) end
+    return r
   end
 
-  if #readings == 1 then
-    callback(readings[1])
-    return
-  end
-
-  local mode = M.options.on_multiple_readings
-  if mode == "first" then
-    callback(readings[1])
-  elseif mode == "all" then
-    callback(table.concat(readings, "/"))
-  else
-    vim.ui.select(readings, {
-      prompt = "Reading for " .. kanji .. ":",
-    }, function(choice)
-      if choice then callback(choice) end
-    end)
-  end
+  return choose(readings, M.options.on_multiple_readings, "Reading for " .. kanji .. ":")
 end
 
-local function lookup_hiragana_async(reading, callback)
+-- Returns the kanji spelling of `reading`, or nil (after notifying) when none
+-- is found or the picker is cancelled.
+local function lookup_hiragana(reading)
   local idx = load_reverse_index()
   local matches = idx and idx[reading] or nil
 
   if not matches or #matches == 0 then
     notify("No kanji found for: " .. reading)
-    return
+    return nil
   end
 
-  if #matches == 1 then
-    callback(matches[1])
-    return
-  end
+  return choose(matches, M.options.on_multiple_kanji, "Kanji for " .. reading .. ":")
+end
 
-  local mode = M.options.on_multiple_kanji
-  if mode == "first" then
-    callback(matches[1])
-  elseif mode == "all" then
-    callback(table.concat(matches, "/"))
-  else
-    vim.ui.select(matches, {
-      prompt = "Kanji for " .. reading .. ":",
-    }, function(choice)
-      if choice then callback(choice) end
-    end)
-  end
+-- Runs `fn` in a new top-level task; errors are raised instead of swallowed.
+local function run(fn)
+  return vim.async.run(fn):raise_on_error()
 end
 
 -- ---------------------------------------------------------------------------
@@ -970,7 +959,8 @@ end
 local function lookup_and_write_after_visual_selection()
   local selected_text = get_visual_selection()
   local bufnr = vim.api.nvim_get_current_buf()
-  lookup_kanji_async(selected_text, function(hiragana)
+  run(function()
+    local hiragana = lookup_kanji(selected_text)
     if hiragana then
       insert_after_mark(bufnr, '>', enclose_in_parentheses(hiragana))
     end
@@ -1005,7 +995,8 @@ local function lookup_and_write_after_current_word()
   -- bytes in the word string so no per-character UTF-8 width math is needed.
   local insert_col_pre = word_start_col + #kanji
 
-  lookup_kanji_async(kanji, function(hiragana)
+  run(function()
+    local hiragana = lookup_kanji(kanji)
     if not hiragana then return end
     local line = vim.api.nvim_buf_get_lines(bufnr, insert_row - 1, insert_row, false)[1] or ""
     local insert_col = math.min(insert_col_pre, #line)
@@ -1027,7 +1018,8 @@ end
 local function lookup_and_write_before_visual_selection_kanji()
   local selected_text = get_visual_selection()
   local bufnr = vim.api.nvim_get_current_buf()
-  lookup_hiragana_async(selected_text, function(kanji)
+  run(function()
+    local kanji = lookup_hiragana(selected_text)
     if kanji then
       insert_at_mark(bufnr, '<', kanji)
     end
@@ -1048,7 +1040,8 @@ local function lookup_and_write_before_current_word_kanji()
   -- original position regardless.
   vim.api.nvim_win_set_cursor(0, save_pos)
 
-  lookup_hiragana_async(reading, function(kanji)
+  run(function()
+    local kanji = lookup_hiragana(reading)
     if not kanji then return end
     vim.api.nvim_buf_set_text(bufnr, start_row - 1, start_col,
       start_row - 1, start_col, { kanji })
@@ -1059,62 +1052,44 @@ end
 -- Dictionary download
 -- ---------------------------------------------------------------------------
 
-local function download_dictionary(callback)
+-- Async: must run inside a vim.async task. Returns true on success.
+local function download_dictionary()
   local url = M.options.dictionary_url
   local dest = M.options.dictionary_path
 
+  -- vim.net.request runs curl.
   if vim.fn.executable("curl") ~= 1 then
     report_error({ "curl is required to download the dictionary; not found in $PATH." })
-    if callback then callback(false) end
-    return
+    return false
   end
 
   -- Ensure the destination directory exists.
-  local dir = vim.fn.fnamemodify(dest, ":h")
-  vim.fn.mkdir(dir, "p")
+  vim.fn.mkdir(vim.fn.fnamemodify(dest, ":h"), "p")
 
   local tmp = dest .. ".download"
   notify("Downloading " .. url .. " ...")
 
-  local cmd = { "curl", "--fail", "--location", "--silent", "--show-error",
-    "--output", tmp, url }
-
-  local function on_exit(obj)
-    local code = obj.code or obj
-    if code ~= 0 then
-      pcall(os.remove, tmp)
-      local stderr = (type(obj) == "table" and obj.stderr) or ""
-      report_error({
-        "Failed to download dictionary (curl exit " .. tostring(code) .. ").",
-        stderr ~= "" and stderr or "URL: " .. url,
-      })
-      if callback then callback(false) end
-      return
-    end
-    local ok, err = os.rename(tmp, dest)
-    if not ok then
-      report_error({ "Failed to move downloaded file to " .. dest .. ": " .. tostring(err) })
-      pcall(os.remove, tmp)
-      if callback then callback(false) end
-      return
-    end
-    -- Invalidate caches so the next lookup rebuilds from the fresh source.
-    M._index = nil
-    M._reverse_index = nil
-    pcall(os.remove, M.options.cache_path)
-    pcall(os.remove, M.options.reverse_cache_path)
-    notify("Dictionary saved to " .. dest)
-    if callback then callback(true) end
+  -- On failure vim.net.request removes the partial `outpath`.
+  local err = vim.async.await(3, vim.net.request, url, { outpath = tmp })
+  if err then
+    pcall(os.remove, tmp)
+    report_error({ "Failed to download dictionary: " .. err, "URL: " .. url })
+    return false
   end
 
-  if vim.system then
-    -- Neovim 0.10+: async, non-blocking.
-    vim.system(cmd, { text = true }, vim.schedule_wrap(on_exit))
-  else
-    -- Fallback for older Neovim: synchronous.
-    local out = vim.fn.system(cmd)
-    on_exit({ code = vim.v.shell_error, stderr = out })
+  local ok, rename_err = os.rename(tmp, dest)
+  if not ok then
+    report_error({ "Failed to move downloaded file to " .. dest .. ": " .. tostring(rename_err) })
+    pcall(os.remove, tmp)
+    return false
   end
+  -- Invalidate caches so the next lookup rebuilds from the fresh source.
+  M._index = nil
+  M._reverse_index = nil
+  pcall(os.remove, M.options.cache_path)
+  pcall(os.remove, M.options.reverse_cache_path)
+  notify("Dictionary saved to " .. dest)
+  return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -1161,7 +1136,7 @@ M.setup = function(options)
   end, { desc = "Rebuild the JmdictFurigana lookup index" })
 
   vim.api.nvim_create_user_command("KanjiToHiraganaDownloadDictionary", function()
-    download_dictionary()
+    run(download_dictionary)
   end, { desc = "Download the latest JmdictFurigana.txt to dictionary_path" })
 end
 
@@ -1180,8 +1155,8 @@ M._internal = {
   load_index = load_index,
   build_reverse_index_from_txt = build_reverse_index_from_txt,
   load_reverse_index = load_reverse_index,
-  lookup_kanji_async = lookup_kanji_async,
-  lookup_hiragana_async = lookup_hiragana_async,
+  lookup_kanji = lookup_kanji,
+  lookup_hiragana = lookup_hiragana,
   download_dictionary = download_dictionary,
   deinflect = deinflect,
   set_notify = function(fn)

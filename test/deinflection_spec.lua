@@ -1,7 +1,7 @@
 -- Tests for verb deinflection support.
 -- Covers:
 --   * deinflect() unit tests (pure function, no index needed)
---   * lookup_kanji_async() integration: conjugated form → dictionary reading
+--   * lookup_kanji() integration: conjugated form → dictionary reading
 --   * Negative case: form with no deinflection hit still notifies, no callback
 
 local t = require('test.testutil')
@@ -154,10 +154,10 @@ t.describe('deinflect', function()
 end)
 
 -- ---------------------------------------------------------------------------
--- lookup_kanji_async integration: conjugated form → dictionary reading
+-- lookup_kanji integration: conjugated form → dictionary reading
 -- ---------------------------------------------------------------------------
 
-t.describe('lookup_kanji_async with deinflection', function()
+t.describe('lookup_kanji with deinflection', function()
   local setup = {
     options = { on_multiple_readings = 'first', fallback_to_web = false },
     index = {
@@ -175,7 +175,7 @@ t.describe('lookup_kanji_async with deinflection', function()
   }
 
   local function lookup(word)
-    return h.lookup(n, 'lookup_kanji_async', word, setup)
+    return h.lookup(n, 'lookup_kanji', word, setup)
   end
 
   t.before_each(function()
