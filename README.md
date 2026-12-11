@@ -88,8 +88,8 @@ require("nvim-kanji-to-hiragana").setup({
   dictionary_url = "https://github.com/Doublevil/JmdictFurigana/releases/latest/download/JmdictFurigana.txt",
 
   -- Precompiled lookup-index caches (auto-managed, mtime-invalidated)
-  cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-index.lua",
-  reverse_cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-reverse-index.lua",
+  cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-index.json",
+  reverse_cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-reverse-index.json",
 
   -- "select" | "first" | "all"
   on_multiple_readings = "select",
@@ -105,10 +105,12 @@ require("nvim-kanji-to-hiragana").setup({
 
 ## How it works
 
-On first lookup of a session, the plugin streams `JmdictFurigana.txt`
-line-by-line and writes a precompiled Lua table to `cache_path`. Subsequent
-sessions load the cached index in ~150 ms via `loadfile`. The cache is
-invalidated automatically when the source file's mtime is newer.
+On the first lookup, the plugin builds the index from `JmdictFurigana.txt` in
+a headless Neovim in the background, so you can keep editing, and writes it as
+JSON to `cache_path`. Later sessions load the cached index in about 0.1 s. The
+cache is invalidated automatically when the source file's mtime is newer.
+Caches from earlier versions (`*.lua` in `stdpath("cache")`) are no longer
+used and can be deleted.
 
 When the input word is not found directly in the index, the plugin attempts
 verb deinflection: it generates candidate dictionary forms covering Ichidan
@@ -122,11 +124,10 @@ The web fallback (if enabled) is only reached if deinflection also fails.
 ## Commands
 
 - `:KanjiToHiraganaDownloadDictionary` — fetch the latest `JmdictFurigana.txt`
-  from `dictionary_url` (default: GitHub releases) into `dictionary_path` and
-  invalidate both caches. Requires `curl` in `$PATH`.
+  from `dictionary_url` (default: GitHub releases) into `dictionary_path`, then
+  rebuild both indexes in the background. Requires `curl` in `$PATH`.
 - `:KanjiToHiraganaRebuildIndex` — delete the forward and reverse caches and
-  rebuild the forward index from the source file. The reverse index is then
-  rebuilt lazily on first hiragana → kanji lookup.
+  rebuild both indexes from the source file in the background.
 
 ## Limitations
 

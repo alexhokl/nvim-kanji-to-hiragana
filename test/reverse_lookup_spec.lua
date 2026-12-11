@@ -86,7 +86,7 @@ t.describe('load_reverse_index', function()
 
   t.it('rebuilds when source is newer than cache', function()
     h.write_file(source, '食べる|たべる|0:た\n')
-    h.write_file(cache, [[return { ["stale"] = { "stale" } }]])
+    h.write_file(cache, '{"stale":["stale"]}')
     h.set_mtime(cache, 1000)
     h.set_mtime(source, 2000)
 

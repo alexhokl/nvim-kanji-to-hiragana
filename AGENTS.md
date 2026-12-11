@@ -4,8 +4,11 @@ Compact context for agents working in this repo. Read before editing.
 
 ## Layout
 
-Single-file Neovim plugin. All runtime code lives in
-`lua/nvim-kanji-to-hiragana.lua`. There is no `plugin/` autoload directory; the
+Runtime code lives in `lua/nvim-kanji-to-hiragana.lua`, except the index
+builder: `lua/nvim-kanji-to-hiragana/build.lua` (pure: no options or
+notifications) builds the forward or reverse index and serializes it, and
+`scripts/build_index.lua` runs it in a headless `nvim --clean -l` worker.
+There is no `plugin/` autoload directory; the
 plugin only activates when the user calls `require("nvim-kanji-to-hiragana").setup{}`.
 
 The Lua module name contains hyphens: `require("nvim-kanji-to-hiragana")`. Do
@@ -21,8 +24,10 @@ It does **not** read `JmdictFurigana.json`; that path was abandoned because
 the primary path.
 
 Default dictionary path: `stdpath('data') .. "/JmdictFurigana.txt"`.
-Default cache path: `stdpath('cache') .. "/nvim-kanji-to-hiragana-index.lua"`
-(precompiled Lua table, mtime-invalidated against the source file).
+Default cache path: `stdpath('cache') .. "/nvim-kanji-to-hiragana-index.json"`
+(JSON, mtime-invalidated against the source file). Do not go back to a
+`loadfile`-able Lua table: the full index has over 200k keys and LuaJIT
+rejects a chunk with more than 65536 constants.
 
 ## Testing
 
@@ -67,6 +72,14 @@ integration tests using a stub index.
   call time so stubs and pickers installed later are used; keep it that way.
   Handlers capture the target insertion position *before* starting the task.
   Do not assume the cursor is still where it started.
+- **Background index build**: `load_index` / `load_reverse_index` (both via
+  `load(direction)`) are async. A fresh cache is loaded synchronously (about
+  0.1 s); otherwise they await the worker via `vim.system`, then load the
+  cache it wrote (temp file + rename). A `vim.async.semaphore(1)` per
+  direction makes concurrent loads share one build. Await `vim.system`
+  through `vim.schedule_wrap`: its callback runs in a fast event context,
+  where `nvim_echo` and buffer edits fail (E5560). `h.internal` runs every
+  `_internal` call in a task, and handlers return their task for tests.
 - **Verb deinflection**: when a word is not found in the index, `deinflect(word)`
   generates candidate dictionary forms and the lookup retries each one. Rules
   cover Ichidan (る-verb), Godan (all nine う-verb columns), irregular する/くる,
@@ -94,8 +107,8 @@ integration tests using a stub index.
 - `:KanjiToHiraganaDownloadDictionary` — downloads with `vim.net.request`
   (`outpath`, curl underneath) in a task to `dictionary_path`; on success
   clears `M._index` and the caches. Tests stub `vim.net.request`.
-- `:KanjiToHiraganaRebuildIndex` — clears `M._index` and `cache_path`, then
-  rebuilds.
+- `:KanjiToHiraganaRebuildIndex` — clears both indexes and caches, then
+  rebuilds both in a task.
 - `<leader>hi` is bound in both normal (`expand("<cword>")`) and visual modes.
 
 ## Conventions

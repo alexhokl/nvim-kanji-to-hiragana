@@ -16,11 +16,11 @@ local default_options = {
   -- JmdictFurigana.txt release asset.
   dictionary_url =
   "https://github.com/Doublevil/JmdictFurigana/releases/latest/download/JmdictFurigana.txt",
-  -- Path to the precompiled Lua index (auto-generated, mtime-invalidated).
-  cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-index.lua",
-  -- Path to the precompiled reverse Lua index (reading -> {texts}).
+  -- Path to the JSON index cache (auto-generated, mtime-invalidated).
+  cache_path = vim.fn.stdpath("cache") .. "/nvim-kanji-to-hiragana-index.json",
+  -- Path to the JSON reverse index cache (reading -> {texts}).
   reverse_cache_path = vim.fn.stdpath("cache") ..
-      "/nvim-kanji-to-hiragana-reverse-index.lua",
+      "/nvim-kanji-to-hiragana-reverse-index.json",
   -- "select" prompts via vim.ui.select; "first" picks the first reading; "all"
   -- joins them with "/".
   on_multiple_readings = "select",
@@ -62,6 +62,17 @@ end
 -- Index loading / building
 -- ---------------------------------------------------------------------------
 
+-- lua/nvim-kanji-to-hiragana/build.lua builds and serializes both indexes.
+-- Building runs in a headless Nvim (scripts/build_index.lua) awaited with
+-- vim.async, so the editor stays responsive meanwhile.
+
+local build = require("nvim-kanji-to-hiragana.build")
+
+-- scripts/build_index.lua, next to this file's lua/ directory.
+local WORKER = vim.fs.joinpath(
+  vim.fs.dirname(vim.fs.dirname(vim.fs.abspath(debug.getinfo(1, "S").source:sub(2)))),
+  "scripts", "build_index.lua")
+
 local function file_mtime(path)
   local stat = vim.uv.fs_stat(path)
   if not stat then return nil end
@@ -69,69 +80,23 @@ local function file_mtime(path)
 end
 
 local function build_index_from_txt(path)
-  if not vim.uv.fs_stat(path) then
-    report_error({
-      "Dictionary not found at " .. path,
-      "Download JmdictFurigana.txt from",
-      "https://github.com/Doublevil/JmdictFurigana/releases",
-      "and place it at the path above (or set dictionary_path in setup()).",
-    })
-    return nil
-  end
+  local idx, err = build.build(path, "forward")
+  if not idx then report_error(err) end
+  return idx
+end
 
-  local idx = {}
-  local ok, err = pcall(function()
-    for raw_line in io.lines(path) do
-      local line = raw_line
-      -- Strip trailing CR if present (CRLF files).
-      if line:sub(-1) == "\r" then line = line:sub(1, -2) end
-      local p1 = line:find("|", 1, true)
-      if p1 then
-        local p2 = line:find("|", p1 + 1, true)
-        local text = line:sub(1, p1 - 1)
-        local reading = p2 and line:sub(p1 + 1, p2 - 1) or line:sub(p1 + 1)
-        if text ~= "" and reading ~= "" then
-          local list = idx[text]
-          if not list then
-            idx[text] = { reading }
-          else
-            local seen = false
-            for _, r in ipairs(list) do
-              if r == reading then seen = true; break end
-            end
-            if not seen then list[#list + 1] = reading end
-          end
-        end
-      end
-    end
-  end)
-  if not ok then
-    report_error({ "Failed to read " .. path, tostring(err) })
-    return nil
-  end
+local function build_reverse_index_from_txt(path)
+  local idx, err = build.build(path, "reverse")
+  if not idx then report_error(err) end
   return idx
 end
 
 local function serialize_index(idx, path)
-  local f, err = io.open(path, "wb")
-  if not f then
-    notify("Could not write cache " .. path .. ": " .. tostring(err),
-      vim.log.levels.WARN)
-    return false
+  local ok, err = build.serialize(idx, path)
+  if not ok then
+    notify("Could not write cache " .. path .. ": " .. err, vim.log.levels.WARN)
   end
-  local parts = { "return {\n" }
-  for text, readings in pairs(idx) do
-    parts[#parts + 1] = "[" .. string.format("%q", text) .. "]={"
-    for i, r in ipairs(readings) do
-      if i > 1 then parts[#parts + 1] = "," end
-      parts[#parts + 1] = string.format("%q", r)
-    end
-    parts[#parts + 1] = "},\n"
-  end
-  parts[#parts + 1] = "}\n"
-  f:write(table.concat(parts))
-  f:close()
-  return true
+  return ok
 end
 
 local function load_cached_index(cache_path, source_path)
@@ -139,13 +104,11 @@ local function load_cached_index(cache_path, source_path)
   local source_mtime = file_mtime(source_path)
   if not cache_mtime or not source_mtime then return nil end
   if cache_mtime < source_mtime then return nil end
-  local chunk, err = loadfile(cache_path)
-  if not chunk then
-    notify("Cache load failed (" .. tostring(err) .. "); rebuilding.",
-      vim.log.levels.WARN)
-    return nil
-  end
-  local ok, idx = pcall(chunk)
+  local f = io.open(cache_path, "rb")
+  if not f then return nil end
+  local content = f:read("*a")
+  f:close()
+  local ok, idx = pcall(vim.json.decode, content)
   if not ok or type(idx) ~= "table" then
     notify("Cache invalid; rebuilding.", vim.log.levels.WARN)
     return nil
@@ -153,100 +116,87 @@ local function load_cached_index(cache_path, source_path)
   return idx
 end
 
-local function load_index(force_rebuild)
-  if not force_rebuild and M._index then return M._index end
-
-  local source_path = M.options.dictionary_path
-  local cache_path = M.options.cache_path
-
-  if not force_rebuild then
-    local cached = load_cached_index(cache_path, source_path)
-    if cached then
-      M._index = cached
-      return cached
-    end
+-- Builds the `direction` cache in a headless Nvim and awaits it. Returns true
+-- on success.
+local function build_cache_async(direction, source_path, cache_path)
+  -- vim.system's callback runs in a fast event context, where most of the API
+  -- (nvim_echo, nvim_buf_set_text, ...) is unavailable; schedule_wrap resumes
+  -- the task on the main loop instead. Returning the SystemObj lets closing
+  -- the task kill the worker.
+  local obj = vim.async.await(1, function(cb)
+    return vim.system({ vim.v.progpath, "--clean", "-l", WORKER, direction, source_path, cache_path },
+      { text = true }, vim.schedule_wrap(cb))
+  end)
+  if obj.code ~= 0 then
+    local lines = vim.split(vim.trim(obj.stderr or ""), "\n")
+    if lines[1] == "" then lines = { "Index build failed (exit " .. obj.code .. ")." } end
+    report_error(lines)
+    return false
   end
-
-  notify("Building reading index from JmdictFurigana.txt (one-time)...")
-  local idx = build_index_from_txt(source_path)
-  if not idx then return nil end
-  serialize_index(idx, cache_path)
-  M._index = idx
-  return idx
+  return true
 end
 
--- ---------------------------------------------------------------------------
--- Reverse index (reading -> {texts})
--- ---------------------------------------------------------------------------
+-- Per direction: the memo field on M, the cache path option, the build
+-- message, and a lock so concurrent loads share one build.
+local KINDS = {
+  forward = {
+    field = "_index",
+    cache_option = "cache_path",
+    message = "Building reading index from JmdictFurigana.txt (one-time, in the background)...",
+  },
+  reverse = {
+    field = "_reverse_index",
+    cache_option = "reverse_cache_path",
+    message = "Building reverse reading index from JmdictFurigana.txt (one-time, in the background)...",
+  },
+}
 
-local function build_reverse_index_from_txt(path)
-  if not vim.uv.fs_stat(path) then
-    report_error({
-      "Dictionary not found at " .. path,
-      "Download JmdictFurigana.txt from",
-      "https://github.com/Doublevil/JmdictFurigana/releases",
-      "and place it at the path above (or set dictionary_path in setup()).",
-    })
-    return nil
-  end
+-- Returns the `direction` index (memoised), loading a fresh cache or building
+-- it first. Async: must run inside a vim.async task.
+local function load(direction, force_rebuild)
+  local kind = KINDS[direction]
+  if not force_rebuild and M[kind.field] then return M[kind.field] end
+  kind.lock = kind.lock or vim.async.semaphore(1)
+  return kind.lock:with(function()
+    -- Another task may have loaded it while this one waited for the lock.
+    if not force_rebuild and M[kind.field] then return M[kind.field] end
 
-  local idx = {}
-  local ok, err = pcall(function()
-    for raw_line in io.lines(path) do
-      local line = raw_line
-      if line:sub(-1) == "\r" then line = line:sub(1, -2) end
-      local p1 = line:find("|", 1, true)
-      if p1 then
-        local p2 = line:find("|", p1 + 1, true)
-        local text = line:sub(1, p1 - 1)
-        local reading = p2 and line:sub(p1 + 1, p2 - 1) or line:sub(p1 + 1)
-        if text ~= "" and reading ~= "" then
-          local list = idx[reading]
-          if not list then
-            idx[reading] = { text }
-          else
-            local seen = false
-            for _, t in ipairs(list) do
-              if t == text then seen = true; break end
-            end
-            if not seen then list[#list + 1] = text end
-          end
-        end
+    local source_path = M.options.dictionary_path
+    local cache_path = M.options[kind.cache_option]
+
+    if not force_rebuild then
+      local cached = load_cached_index(cache_path, source_path)
+      if cached then
+        M[kind.field] = cached
+        return cached
       end
     end
-  end)
-  if not ok then
-    report_error({ "Failed to read " .. path, tostring(err) })
-    return nil
-  end
-  return idx
-end
 
-local function load_cached_reverse_index(cache_path, source_path)
-  -- Reuse the same staleness rules as the forward cache.
-  return load_cached_index(cache_path, source_path)
-end
-
-local function load_reverse_index(force_rebuild)
-  if not force_rebuild and M._reverse_index then return M._reverse_index end
-
-  local source_path = M.options.dictionary_path
-  local cache_path = M.options.reverse_cache_path
-
-  if not force_rebuild then
-    local cached = load_cached_reverse_index(cache_path, source_path)
-    if cached then
-      M._reverse_index = cached
-      return cached
+    if not vim.uv.fs_stat(source_path) then
+      -- Report without spawning the worker.
+      build_index_from_txt(source_path)
+      return nil
     end
-  end
+    notify(kind.message)
+    if not build_cache_async(direction, source_path, cache_path) then return nil end
+    local idx = load_cached_index(cache_path, source_path)
+    if not idx then
+      report_error({ "Built index at " .. cache_path .. " could not be loaded." })
+      return nil
+    end
+    M[kind.field] = idx
+    return idx
+  end)
+end
 
-  notify("Building reverse reading index from JmdictFurigana.txt (one-time)...")
-  local idx = build_reverse_index_from_txt(source_path)
-  if not idx then return nil end
-  serialize_index(idx, cache_path)
-  M._reverse_index = idx
-  return idx
+-- text -> { readings }. Async: must run inside a vim.async task.
+local function load_index(force_rebuild)
+  return load("forward", force_rebuild)
+end
+
+-- reading -> { texts }. Async: must run inside a vim.async task.
+local function load_reverse_index(force_rebuild)
+  return load("reverse", force_rebuild)
 end
 
 -- ---------------------------------------------------------------------------
@@ -959,7 +909,7 @@ end
 local function lookup_and_write_after_visual_selection()
   local selected_text = get_visual_selection()
   local bufnr = vim.api.nvim_get_current_buf()
-  run(function()
+  return run(function()
     local hiragana = lookup_kanji(selected_text)
     if hiragana then
       insert_after_mark(bufnr, '>', enclose_in_parentheses(hiragana))
@@ -995,7 +945,7 @@ local function lookup_and_write_after_current_word()
   -- bytes in the word string so no per-character UTF-8 width math is needed.
   local insert_col_pre = word_start_col + #kanji
 
-  run(function()
+  return run(function()
     local hiragana = lookup_kanji(kanji)
     if not hiragana then return end
     local line = vim.api.nvim_buf_get_lines(bufnr, insert_row - 1, insert_row, false)[1] or ""
@@ -1018,7 +968,7 @@ end
 local function lookup_and_write_before_visual_selection_kanji()
   local selected_text = get_visual_selection()
   local bufnr = vim.api.nvim_get_current_buf()
-  run(function()
+  return run(function()
     local kanji = lookup_hiragana(selected_text)
     if kanji then
       insert_at_mark(bufnr, '<', kanji)
@@ -1040,7 +990,7 @@ local function lookup_and_write_before_current_word_kanji()
   -- original position regardless.
   vim.api.nvim_win_set_cursor(0, save_pos)
 
-  run(function()
+  return run(function()
     local kanji = lookup_hiragana(reading)
     if not kanji then return end
     vim.api.nvim_buf_set_text(bufnr, start_row - 1, start_col,
@@ -1126,17 +1076,24 @@ M.setup = function(options)
   )
 
   vim.api.nvim_create_user_command("KanjiToHiraganaRebuildIndex", function()
-    M._index = nil
-    M._reverse_index = nil
-    pcall(os.remove, M.options.cache_path)
-    pcall(os.remove, M.options.reverse_cache_path)
-    if load_index(true) then
-      notify("Index rebuilt.")
-    end
-  end, { desc = "Rebuild the JmdictFurigana lookup index" })
+    run(function()
+      M._index = nil
+      M._reverse_index = nil
+      pcall(os.remove, M.options.cache_path)
+      pcall(os.remove, M.options.reverse_cache_path)
+      if load_index(true) and load_reverse_index(true) then
+        notify("Index rebuilt.")
+      end
+    end)
+  end, { desc = "Rebuild the JmdictFurigana lookup indexes in the background" })
 
   vim.api.nvim_create_user_command("KanjiToHiraganaDownloadDictionary", function()
-    run(download_dictionary)
+    run(function()
+      -- Rebuild the indexes now rather than on the next lookup.
+      if download_dictionary() and load_index() and load_reverse_index() then
+        notify("Indexes rebuilt.")
+      end
+    end)
   end, { desc = "Download the latest JmdictFurigana.txt to dictionary_path" })
 end
 
@@ -1155,6 +1112,7 @@ M._internal = {
   load_index = load_index,
   build_reverse_index_from_txt = build_reverse_index_from_txt,
   load_reverse_index = load_reverse_index,
+  lookup_and_write_after_current_word = lookup_and_write_after_current_word,
   lookup_kanji = lookup_kanji,
   lookup_hiragana = lookup_hiragana,
   download_dictionary = download_dictionary,

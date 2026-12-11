@@ -64,14 +64,14 @@ t.describe('serialize_index', function()
     h.clear(n)
   end)
 
-  t.it('round-trips via loadfile', function()
+  t.it('round-trips via JSON', function()
     local idx = {
       ['食べる'] = { 'たべる' },
       ['今日'] = { 'きょう', 'こんにち' },
     }
     local path = vim.fn.tempname()
     t.eq(true, internal('serialize_index', idx, path))
-    local loaded = assert(loadfile(path))()
+    local loaded = vim.json.decode(h.read_file(path))
     t.eq(idx['食べる'], loaded['食べる'])
     t.eq(idx['今日'], loaded['今日'])
     os.remove(path)
@@ -85,11 +85,34 @@ t.describe('serialize_index', function()
     }
     local path = vim.fn.tempname()
     t.eq(true, internal('serialize_index', idx, path))
-    local loaded = assert(loadfile(path))()
+    local loaded = vim.json.decode(h.read_file(path))
     t.eq(idx['quote"key'], loaded['quote"key'])
     t.eq(idx['back\\key'], loaded['back\\key'])
     t.eq(idx['newline\nk'], loaded['newline\nk'])
     os.remove(path)
+  end)
+
+  t.it('loads an index with more keys than a Lua chunk has constants', function()
+    -- Regression: the full dictionary has over 200k keys; a Lua-table cache
+    -- failed loadfile with "more than 65536 constants".
+    local source = vim.fn.tempname()
+    h.write_file(source, 'x|y|0:x\n')
+    h.set_mtime(source, 1000)
+    local n_keys = n.exec_lua(function(src)
+      local plugin = require('nvim-kanji-to-hiragana')
+      local idx = {}
+      for i = 1, 70000 do
+        idx['k' .. i] = { 'r' .. i }
+      end
+      local cache = vim.fn.tempname()
+      assert(plugin._internal.serialize_index(idx, cache))
+      vim.uv.fs_utime(cache, 2000, 2000)
+      local loaded = plugin._internal.load_cached_index(cache, src)
+      os.remove(cache)
+      return loaded and vim.tbl_count(loaded)
+    end, source)
+    os.remove(source)
+    t.eq(70000, n_keys)
   end)
 
   t.it('returns false when the cache path is unwritable', function()
@@ -113,7 +136,7 @@ t.describe('cache invalidation', function()
 
   t.it('returns nil when source is newer than cache', function()
     h.write_file(source, '食べる|たべる|0:た\n')
-    h.write_file(cache, 'return { foo = 1 }\n')
+    h.write_file(cache, '{"foo":["bar"]}')
     h.set_mtime(cache, 1000)
     h.set_mtime(source, 2000)
     t.eq(nil, internal('load_cached_index', cache, source))
@@ -121,7 +144,7 @@ t.describe('cache invalidation', function()
 
   t.it('loads cache when cache is at-or-newer than source', function()
     h.write_file(source, '食べる|たべる|0:た\n')
-    h.write_file(cache, [[return { ["食べる"] = { "たべる" } }]])
+    h.write_file(cache, '{"食べる":["たべる"]}')
     h.set_mtime(source, 1000)
     h.set_mtime(cache, 2000)
     t.eq({ 'たべる' }, internal('load_cached_index', cache, source)['食べる'])
@@ -133,7 +156,7 @@ t.describe('cache invalidation', function()
 
   t.it('returns nil and notifies on corrupt cache', function()
     h.write_file(source, 'x|y|0:x\n')
-    h.write_file(cache, 'this is not lua {{{')
+    h.write_file(cache, 'this is not json {{{')
     h.set_mtime(source, 1000)
     h.set_mtime(cache, 2000)
     t.eq(nil, internal('load_cached_index', cache, source))
@@ -171,6 +194,96 @@ t.describe('load_index', function()
   t.it('returns nil when the source is missing', function()
     set_options({ dictionary_path = '/no/such/file.txt', cache_path = vim.fn.tempname() })
     t.eq(nil, internal('load_index', true))
+  end)
+end)
+
+t.describe('background index build', function()
+  local source, cache, reverse_cache
+
+  --- Wraps vim.system in the child to record the commands it runs.
+  local function record_system()
+    n.exec_lua(function()
+      _G.spawned = {}
+      local system = vim.system
+      vim.system = function(cmd, ...)
+        table.insert(_G.spawned, cmd)
+        return system(cmd, ...)
+      end
+    end)
+  end
+
+  local function spawned()
+    return n.exec_lua(function()
+      return _G.spawned
+    end)
+  end
+
+  t.before_each(function()
+    h.clear(n)
+    source = vim.fn.tempname()
+    cache = vim.fn.tempname()
+    reverse_cache = vim.fn.tempname()
+    h.write_file(source, '食べる|たべる|0:た\n今日|きょう|0:きょう\n今日|こんにち|0:こん;1:にち\n')
+    set_options({ dictionary_path = source, cache_path = cache, reverse_cache_path = reverse_cache })
+    record_system()
+  end)
+
+  t.after_each(function()
+    os.remove(source)
+    os.remove(cache)
+    os.remove(reverse_cache)
+  end)
+
+  t.it('builds each index in a headless Nvim running scripts/build_index.lua', function()
+    t.eq({ 'たべる' }, internal('load_index')['食べる'])
+    t.eq({ '今日' }, internal('load_reverse_index')['きょう'])
+    local cmds = spawned()
+    t.eq(2, #cmds)
+    t.eq({ '--clean', '-l' }, { cmds[1][2], cmds[1][3] })
+    t.matches('/scripts/build_index%.lua$', cmds[1][4])
+    t.eq({ 'forward', source, cache }, { cmds[1][5], cmds[1][6], cmds[1][7] })
+    t.eq({ 'reverse', source, reverse_cache }, { cmds[2][5], cmds[2][6], cmds[2][7] })
+  end)
+
+  t.it('does not rebuild when the cache is fresh', function()
+    internal('load_index')
+    n.exec_lua(function()
+      require('nvim-kanji-to-hiragana')._index = nil
+    end)
+    internal('load_index')
+    t.eq(1, #spawned())
+  end)
+
+  t.it('shares one build between concurrent loads', function()
+    local r = n.exec_lua(function()
+      local load = require('nvim-kanji-to-hiragana')._internal.load_index
+      local a, b = vim.async.run(load), vim.async.run(load)
+      local ia, ib = a:wait(10000), b:wait(10000)
+      return { spawned = #_G.spawned, same = ia == ib }
+    end)
+    t.eq({ spawned = 1, same = true }, r)
+  end)
+
+  t.it('reports a failed build and returns nil', function()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir)
+    set_options({ dictionary_path = dir }) -- exists but cannot be read as lines
+    t.eq(nil, internal('load_index'))
+    t.matches('Failed to read ' .. vim.pesc(dir), n.exec_lua(function()
+      return vim.fn.execute('messages')
+    end))
+    vim.fn.delete(dir, 'd')
+  end)
+
+  t.it('inserts the reading after building the index on first use', function()
+    -- <cword> splits by character class, so use an all-kanji word.
+    n.api.nvim_buf_set_lines(0, 0, -1, false, { '今日' })
+    n.api.nvim_win_set_cursor(0, { 1, 0 })
+    set_options({ on_multiple_readings = 'first' })
+    n.exec_lua(function()
+      require('nvim-kanji-to-hiragana')._internal.lookup_and_write_after_current_word():wait(10000)
+    end)
+    t.eq({ '今日(きょう)' }, n.api.nvim_buf_get_lines(0, 0, -1, false))
   end)
 end)
 
@@ -315,7 +428,7 @@ t.describe('download_dictionary', function()
   t.it('writes file to dictionary_path and clears the cache on success', function()
     local dest = vim.fn.tempname()
     local cache = vim.fn.tempname()
-    h.write_file(cache, 'return {}')
+    h.write_file(cache, '{}')
     set_options({ dictionary_path = dest, cache_path = cache })
     n.exec_lua(function()
       require('nvim-kanji-to-hiragana')._index = { foo = { 'bar' } }

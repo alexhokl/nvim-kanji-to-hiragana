@@ -21,12 +21,13 @@ function M.clear(n)
   end)
 end
 
---- Calls `_internal[fn](...)` in the child and returns its result.
+--- Calls `_internal[fn](...)` in a vim.async task in the child (the index
+--- loaders are async and may build in a headless Nvim) and returns its result.
 --- @param n table the `test.functional.testnvim` module of the spec
 --- @param fn string
 function M.internal(n, fn, ...)
   return n.exec_lua(function(f, ...)
-    return require('nvim-kanji-to-hiragana')._internal[f](...)
+    return vim.async.run(require('nvim-kanji-to-hiragana')._internal[f], ...):wait(10000)
   end, fn, ...)
 end
 
